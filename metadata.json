@@ -1,0 +1,5 @@
+{
+  "name": "SII F29 Tax Summary",
+  "description": "Aplicación para extraer datos de Formulario 29 (SII Chile) desde PDFs/Imágenes y generar resúmenes en Excel con cálculos de IVA, Neto, PPM y Honorarios.",
+  "requestFramePermissions": []
+}
