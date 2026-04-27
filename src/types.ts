@@ -17,4 +17,5 @@ export interface MonthRecord {
   };
   status: 'empty' | 'loading' | 'ready' | 'error';
   errorMessage?: string;
+  pdfUrl?: string;
 }

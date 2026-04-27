@@ -8,13 +8,29 @@ import {
   Loader2,
   Calculator,
   Download,
-  Plus
+  Plus,
+  Eye,
+  X
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import * as XLSX from 'xlsx';
-import { extractF29Data } from './services/gemini';
+import { 
+  BarChart, 
+  Bar, 
+  XAxis, 
+  YAxis, 
+  CartesianGrid, 
+  Tooltip, 
+  Legend, 
+  ResponsiveContainer,
+  LineChart,
+  Line,
+  AreaChart,
+  Area
+} from 'recharts';
+import { parseF29Pdf } from './services/pdfParser';
 import { MonthRecord } from './types';
-import { cn, formatCLP, MONTHS } from './lib/utils';
+import { cn, formatCLP, MONTHS, normalizeRUT } from './lib/utils';
 
 export default function App() {
   const [records, setRecords] = useState<MonthRecord[]>(
@@ -28,106 +44,148 @@ export default function App() {
   const [globalYear, setGlobalYear] = useState(new Date().getFullYear());
   const [accountingName, setAccountingName] = useState('');
   const [companyRut, setCompanyRut] = useState<string | null>(null);
+  const [viewingPdf, setViewingPdf] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const batchInputRef = useRef<HTMLInputElement>(null);
   const [activeMonth, setActiveMonth] = useState<number | null>(null);
+
+  const processFile = async (file: File, monthIndex: number | null = null) => {
+    let targetMonth = monthIndex;
+    
+    // If no monthIndex provided, we'll try to find it from the file content
+    // But first we set a temporary loading state if we know the month
+    if (targetMonth !== null) {
+      setRecords(prev => prev.map(r => r.monthIndex === targetMonth ? { 
+        ...r, 
+        status: 'loading', 
+        fileName: file.name,
+        errorMessage: undefined 
+      } : r));
+    }
+
+    try {
+      const extracted = await parseF29Pdf(file);
+      const pdfUrl = URL.createObjectURL(file);
+      
+      // If we didn't have a monthIndex, determine it from extracted periodo (YYYYMM)
+      if (targetMonth === null) {
+        const monthStr = extracted.periodo.slice(-2);
+        const yearStr = extracted.periodo.slice(0, 4);
+        
+        if (parseInt(yearStr) !== globalYear) {
+          throw new Error(`Año incorrecto. El documento es de ${yearStr}, pero el año fiscal es ${globalYear}.`);
+        }
+        
+        targetMonth = parseInt(monthStr) - 1;
+        
+        if (targetMonth < 0 || targetMonth > 11) {
+          throw new Error(`Periodo inválido extraído: ${extracted.periodo}`);
+        }
+
+        // Set loading state now that we know the month
+        setRecords(prev => prev.map(r => r.monthIndex === targetMonth ? { 
+          ...r, 
+          status: 'loading', 
+          fileName: file.name,
+          errorMessage: undefined 
+        } : r));
+      } else {
+        // Validation: Check if the period matches the expected month and year
+        const expectedMonth = (targetMonth + 1).toString().padStart(2, '0');
+        const expectedPeriod = `${globalYear}${expectedMonth}`;
+        
+        if (extracted.periodo !== expectedPeriod) {
+          throw new Error(`Archivo incorrecto. El periodo del documento es ${extracted.periodo}, pero se esperaba ${expectedPeriod}.`);
+        }
+      }
+
+      // Validation: Check if the RUT matches the companyRut
+      setCompanyRut(prev => {
+        const normalizedNew = normalizeRUT(extracted.rut);
+        if (!prev) return normalizedNew;
+        
+        const normalizedPrev = normalizeRUT(prev);
+        
+        // Check for exact match or if one is a prefix of another (handling missing DVs)
+        const isMatch = normalizedNew === normalizedPrev || 
+                        (normalizedNew.length >= 7 && normalizedPrev.length >= 7 && 
+                         (normalizedNew.startsWith(normalizedPrev) || normalizedPrev.startsWith(normalizedNew)));
+
+        if (!isMatch) {
+          throw new Error(`RUT incorrecto. El RUT del documento es ${extracted.rut}, pero se esperaba ${prev}.`);
+        }
+        return normalizedPrev; // Keep the original normalized one
+      });
+
+      // Business Logic Calculation:
+      // IVA Débito = Cod 538 (Total Débitos)
+      // Neto Venta = Cod 563 (Base Imponible)
+      // IVA Crédito = Sum of (Cod 520 + Cod 528)
+      
+      const ivaDebito = extracted.codigo538 || extracted.codigo563 * 0.19; 
+      const ivaCredito = (extracted.codigo520 || extracted.codigo537) + extracted.codigo528;
+      
+      const netoVenta = extracted.codigo563 || Math.round(ivaDebito / 0.19);
+      const totalVenta = netoVenta + ivaDebito;
+      
+      const netoCompra = Math.round(ivaCredito / 0.19);
+      const totalCompra = netoCompra + ivaCredito;
+
+      setRecords(prev => prev.map(r => r.monthIndex === targetMonth ? {
+        ...r,
+        status: 'ready',
+        errorMessage: undefined,
+        fileName: file.name,
+        pdfUrl: pdfUrl,
+        data: {
+          ivaDebito,
+          ivaCredito,
+          ppm: extracted.codigo062,
+          remanente: extracted.codigo077,
+          facturaRet: extracted.codigo587,
+          honorarios: r.data?.honorarios || 0,
+          netoVenta,
+          totalVenta,
+          netoCompra,
+          totalCompra,
+          rut: extracted.rut
+        }
+      } : r));
+    } catch (error) {
+      console.error(error);
+      const errorMsg = error instanceof Error ? error.message : "Error desconocido al procesar el archivo.";
+      
+      if (targetMonth !== null) {
+        setRecords(prev => prev.map(r => r.monthIndex === targetMonth ? { 
+          ...r, 
+          status: 'error', 
+          errorMessage: errorMsg,
+          fileName: file.name
+        } : r));
+      } else {
+        // If we couldn't even determine the month, we can't show the error on a specific card easily
+        // unless we show a global toast or similar. For now, let's just log it.
+        alert(`Error procesando ${file.name}: ${errorMsg}`);
+      }
+    }
+  };
 
   const handleFileUpload = async (event: React.ChangeEvent<HTMLInputElement>, monthIndex: number) => {
     const file = event.target.files?.[0];
     if (!file) return;
+    await processFile(file, monthIndex);
+    event.target.value = ''; // Reset input
+  };
 
-    // Update status to loading
-    setRecords(prev => prev.map(r => r.monthIndex === monthIndex ? { 
-      ...r, 
-      status: 'loading', 
-      fileName: file.name,
-      errorMessage: undefined 
-    } : r));
-
-    try {
-      const reader = new FileReader();
-      reader.onload = async (e) => {
-        const base64 = e.target?.result as string;
-        try {
-          const extracted = await extractF29Data(base64, file.type);
-          
-          // Validation: Check if the period matches the expected month and year
-          const expectedMonth = (monthIndex + 1).toString().padStart(2, '0');
-          const expectedPeriod = `${globalYear}${expectedMonth}`;
-          
-          if (extracted.periodo !== expectedPeriod) {
-            setRecords(prev => prev.map(r => r.monthIndex === monthIndex ? { 
-              ...r, 
-              status: 'error', 
-              errorMessage: `Archivo incorrecto. El periodo del documento es ${extracted.periodo}, pero se esperaba ${expectedPeriod}.` 
-            } : r));
-            return;
-          }
-
-          // Validation: Check if the RUT matches the companyRut
-          if (!companyRut) {
-            setCompanyRut(extracted.rut);
-          } else if (extracted.rut !== companyRut) {
-            setRecords(prev => prev.map(r => r.monthIndex === monthIndex ? { 
-              ...r, 
-              status: 'error', 
-              errorMessage: `RUT incorrecto. El RUT del documento es ${extracted.rut}, pero se esperaba ${companyRut}.` 
-            } : r));
-            return;
-          }
-
-          // Calculation logic based on user requirements:
-          // "no tomar en cuenta el remanente ni las notas de credito"
-          // "si hay remanente tomar el codigo 520 para los creditos"
-          
-          // If there is a current remanente (077), it means credits > debits.
-          // The user wants to use 520 (Crédito del giro) as the "pure" credit if possible.
-          // Let's use 538 for Debits and 520 for Credits as requested for the "pure" calc.
-          
-          const ivaDebito = extracted.codigo538;
-          const ivaCredito = extracted.codigo077 > 0 ? extracted.codigo520 : extracted.codigo537;
-          
-          const netoVenta = Math.round(ivaDebito / 0.19);
-          const totalVenta = netoVenta + ivaDebito;
-          
-          const netoCompra = Math.round(ivaCredito / 0.19);
-          const totalCompra = netoCompra + ivaCredito;
-
-          setRecords(prev => prev.map(r => r.monthIndex === monthIndex ? {
-            ...r,
-            status: 'ready',
-            errorMessage: undefined,
-            data: {
-              ivaDebito,
-              ivaCredito,
-              ppm: extracted.codigo062,
-              remanente: extracted.codigo077,
-              facturaRet: extracted.codigo587,
-              honorarios: 0, // Manual input
-              netoVenta,
-              totalVenta,
-              netoCompra,
-              totalCompra,
-              rut: extracted.rut
-            }
-          } : r));
-        } catch (error) {
-          console.error(error);
-          setRecords(prev => prev.map(r => r.monthIndex === monthIndex ? { 
-            ...r, 
-            status: 'error', 
-            errorMessage: "No se pudo extraer la información del documento. Asegúrate de que sea un F29 válido." 
-          } : r));
-        }
-      };
-      reader.readAsDataURL(file);
-    } catch (error) {
-      console.error(error);
-      setRecords(prev => prev.map(r => r.monthIndex === monthIndex ? { 
-        ...r, 
-        status: 'error', 
-        errorMessage: "Error al procesar el archivo." 
-      } : r));
+  const handleBatchUpload = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(event.target.files || []) as File[];
+    if (files.length === 0) return;
+    
+    // Process files sequentially to avoid hitting Gemini rate limits too hard
+    for (const file of files) {
+      await processFile(file);
     }
+    event.target.value = ''; // Reset input
   };
 
   const handleHonorariosChange = (monthIndex: number, value: number) => {
@@ -139,6 +197,11 @@ export default function App() {
   };
 
   const clearRecord = (monthIndex: number) => {
+    const record = records.find(r => r.monthIndex === monthIndex);
+    if (record?.pdfUrl) {
+      URL.revokeObjectURL(record.pdfUrl);
+    }
+
     const updatedRecords = records.map(r => 
       r.monthIndex === monthIndex 
         ? { monthIndex, year: globalYear, status: 'empty', errorMessage: undefined } 
@@ -153,6 +216,10 @@ export default function App() {
   };
 
   const clearAllRecords = () => {
+    records.forEach(r => {
+      if (r.pdfUrl) URL.revokeObjectURL(r.pdfUrl);
+    });
+
     setRecords(MONTHS.map((_, i) => ({
       monthIndex: i,
       year: globalYear,
@@ -226,6 +293,16 @@ export default function App() {
     return acc;
   }, { netoVenta: 0, ivaDebito: 0, netoCompra: 0, ivaCredito: 0, ppm: 0, facturaRet: 0, honorarios: 0 });
 
+  const chartData = records
+    .filter(r => r.status === 'ready' && r.data)
+    .map(r => ({
+      name: MONTHS[r.monthIndex].substring(0, 3),
+      ventas: r.data!.netoVenta,
+      compras: r.data!.netoCompra,
+      ivaDebito: r.data!.ivaDebito,
+      ivaCredito: r.data!.ivaCredito,
+    }));
+
   const handleYearChange = (year: number) => {
     setGlobalYear(year);
     setRecords(MONTHS.map((_, i) => ({
@@ -279,6 +356,21 @@ export default function App() {
             <FileSpreadsheet size={20} />
             Exportar Excel
           </button>
+          <button
+            onClick={() => batchInputRef.current?.click()}
+            className="flex items-center gap-2 bg-blue-600 hover:bg-blue-700 text-white px-6 py-2.5 rounded-lg font-semibold transition-all shadow-sm self-end"
+          >
+            <FileUp size={20} />
+            Carga Masiva
+          </button>
+          <input 
+            type="file" 
+            ref={batchInputRef}
+            onChange={handleBatchUpload}
+            multiple
+            accept="application/pdf,image/*"
+            className="hidden"
+          />
           {records.some(r => r.status !== 'empty') && (
             <button
               onClick={clearAllRecords}
@@ -300,64 +392,129 @@ export default function App() {
               onUpload={(e) => handleFileUpload(e, record.monthIndex)}
               onHonorariosChange={(val) => handleHonorariosChange(record.monthIndex, val)}
               onClear={() => clearRecord(record.monthIndex)}
+              onViewPdf={() => setViewingPdf(record.pdfUrl || null)}
             />
           ))}
         </section>
 
+        <AnimatePresence>
+          {viewingPdf && (
+            <motion.div 
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              className="fixed inset-0 bg-black/60 backdrop-blur-sm z-50 flex items-center justify-center p-4 md:p-8"
+              onClick={() => setViewingPdf(null)}
+            >
+              <motion.div 
+                initial={{ scale: 0.9, opacity: 0 }}
+                animate={{ scale: 1, opacity: 1 }}
+                exit={{ scale: 0.9, opacity: 0 }}
+                className="bg-white w-full h-full max-w-5xl rounded-3xl overflow-hidden shadow-2xl relative flex flex-col"
+                onClick={(e) => e.stopPropagation()}
+              >
+                <div className="p-4 border-b flex justify-between items-center bg-gray-50">
+                  <h3 className="font-bold text-gray-700">Visor de F29</h3>
+                  <button 
+                    onClick={() => setViewingPdf(null)}
+                    className="p-2 hover:bg-gray-200 rounded-full transition-colors"
+                  >
+                    <X size={24} />
+                  </button>
+                </div>
+                <div className="flex-1">
+                  <iframe 
+                    src={viewingPdf} 
+                    className="w-full h-full border-none"
+                    title="PDF Viewer"
+                  />
+                </div>
+              </motion.div>
+            </motion.div>
+          )}
+        </AnimatePresence>
+
         {records.some(r => r.status === 'ready') && (
-          <section className="bg-white rounded-3xl border border-gray-100 shadow-xl overflow-hidden">
-            <div className="p-8 border-b border-gray-50 bg-gray-50/50">
-              <h2 className="text-xl font-bold flex items-center gap-2">
-                <Calculator className="text-blue-500" size={20} />
-                Resumen Acumulado {globalYear}
-              </h2>
-            </div>
-            <div className="overflow-x-auto">
-              <table className="w-full text-left border-collapse">
-                <thead>
-                  <tr className="bg-gray-50/30">
-                    <th className="p-4 text-xs font-bold text-gray-400 uppercase tracking-wider border-b">Concepto</th>
-                    <th className="p-4 text-xs font-bold text-gray-400 uppercase tracking-wider border-b text-right">Total Acumulado</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-gray-50">
-                  <tr>
-                    <td className="p-4 text-sm text-gray-600">Neto Ventas Estimado</td>
-                    <td className="p-4 text-sm font-bold text-right">{formatCLP(totalSummary.netoVenta)}</td>
-                  </tr>
-                  <tr>
-                    <td className="p-4 text-sm text-gray-600">IVA Débito (Total)</td>
-                    <td className="p-4 text-sm font-bold text-right text-blue-600">{formatCLP(totalSummary.ivaDebito)}</td>
-                  </tr>
-                  <tr>
-                    <td className="p-4 text-sm text-gray-600">IVA Crédito (Total)</td>
-                    <td className="p-4 text-sm font-bold text-right text-green-600">{formatCLP(totalSummary.ivaCredito)}</td>
-                  </tr>
-                  <tr>
-                    <td className="p-4 text-sm text-gray-600">PPM Pagado</td>
-                    <td className="p-4 text-sm font-bold text-right">{formatCLP(totalSummary.ppm)}</td>
-                  </tr>
-                  <tr>
-                    <td className="p-4 text-sm text-gray-600">Factura Retención (587)</td>
-                    <td className="p-4 text-sm font-bold text-right text-orange-600">{formatCLP(totalSummary.facturaRet)}</td>
-                  </tr>
-                  <tr>
-                    <td className="p-4 text-sm text-gray-600">Honorarios Registrados</td>
-                    <td className="p-4 text-sm font-bold text-right text-purple-600">{formatCLP(totalSummary.honorarios)}</td>
-                  </tr>
-                  <tr className="bg-blue-50/30">
-                    <td className="p-4 text-sm font-bold text-gray-800">Diferencia IVA (Débito - Crédito)</td>
-                    <td className={cn(
-                      "p-4 text-sm font-black text-right",
-                      totalSummary.ivaDebito - totalSummary.ivaCredito > 0 ? "text-red-600" : "text-green-600"
-                    )}>
-                      {formatCLP(totalSummary.ivaDebito - totalSummary.ivaCredito)}
-                    </td>
-                  </tr>
-                </tbody>
-              </table>
-            </div>
-          </section>
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-8">
+            <section className="lg:col-span-2 bg-white rounded-3xl border border-gray-100 shadow-xl overflow-hidden flex flex-col">
+              <div className="p-8 border-b border-gray-50 bg-gray-50/50">
+                <h2 className="text-xl font-bold flex items-center gap-2">
+                  <Calculator className="text-blue-500" size={20} />
+                  Evolución Anual (Neto)
+                </h2>
+              </div>
+              <div className="p-8 flex-1 min-h-[400px]">
+                <ResponsiveContainer width="100%" height="100%">
+                  <BarChart data={chartData}>
+                    <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#f0f0f0" />
+                    <XAxis dataKey="name" axisLine={false} tickLine={false} tick={{fill: '#9ca3af', fontSize: 12}} />
+                    <YAxis axisLine={false} tickLine={false} tick={{fill: '#9ca3af', fontSize: 12}} tickFormatter={(value) => `$${value/1000000}M`} />
+                    <Tooltip 
+                      formatter={(value: number) => formatCLP(value)}
+                      contentStyle={{ borderRadius: '12px', border: 'none', boxShadow: '0 10px 15px -3px rgb(0 0 0 / 0.1)' }}
+                    />
+                    <Legend iconType="circle" wrapperStyle={{ paddingTop: '20px' }} />
+                    <Bar dataKey="ventas" name="Neto Ventas" fill="#3b82f6" radius={[4, 4, 0, 0]} />
+                    <Bar dataKey="compras" name="Neto Compras" fill="#10b981" radius={[4, 4, 0, 0]} />
+                  </BarChart>
+                </ResponsiveContainer>
+              </div>
+            </section>
+
+            <section className="bg-white rounded-3xl border border-gray-100 shadow-xl overflow-hidden">
+              <div className="p-8 border-b border-gray-50 bg-gray-50/50">
+                <h2 className="text-xl font-bold flex items-center gap-2">
+                  <Calculator className="text-blue-500" size={20} />
+                  Resumen Acumulado {globalYear}
+                </h2>
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse">
+                  <thead>
+                    <tr className="bg-gray-50/30">
+                      <th className="p-4 text-xs font-bold text-gray-400 uppercase tracking-wider border-b">Concepto</th>
+                      <th className="p-4 text-xs font-bold text-gray-400 uppercase tracking-wider border-b text-right">Total Acumulado</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-gray-50">
+                    <tr>
+                      <td className="p-4 text-sm text-gray-600">Neto Ventas Estimado</td>
+                      <td className="p-4 text-sm font-bold text-right">{formatCLP(totalSummary.netoVenta)}</td>
+                    </tr>
+                    <tr>
+                      <td className="p-4 text-sm text-gray-600">IVA Débito (Total)</td>
+                      <td className="p-4 text-sm font-bold text-right text-blue-600">{formatCLP(totalSummary.ivaDebito)}</td>
+                    </tr>
+                    <tr>
+                      <td className="p-4 text-sm text-gray-600">IVA Crédito (Total)</td>
+                      <td className="p-4 text-sm font-bold text-right text-green-600">{formatCLP(totalSummary.ivaCredito)}</td>
+                    </tr>
+                    <tr>
+                      <td className="p-4 text-sm text-gray-600">PPM Pagado</td>
+                      <td className="p-4 text-sm font-bold text-right">{formatCLP(totalSummary.ppm)}</td>
+                    </tr>
+                    <tr>
+                      <td className="p-4 text-sm text-gray-600">Factura Retención (587)</td>
+                      <td className="p-4 text-sm font-bold text-right text-orange-600">{formatCLP(totalSummary.facturaRet)}</td>
+                    </tr>
+                    <tr>
+                      <td className="p-4 text-sm text-gray-600">Honorarios Registrados</td>
+                      <td className="p-4 text-sm font-bold text-right text-purple-600">{formatCLP(totalSummary.honorarios)}</td>
+                    </tr>
+                    <tr className="bg-blue-50/30">
+                      <td className="p-4 text-sm font-bold text-gray-800">Diferencia IVA (Débito - Crédito)</td>
+                      <td className={cn(
+                        "p-4 text-sm font-black text-right",
+                        totalSummary.ivaDebito - totalSummary.ivaCredito > 0 ? "text-red-600" : "text-green-600"
+                      )}>
+                        {formatCLP(totalSummary.ivaDebito - totalSummary.ivaCredito)}
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </section>
+          </div>
         )}
       </main>
 
@@ -373,13 +530,15 @@ interface MonthCardProps {
   onUpload: (e: React.ChangeEvent<HTMLInputElement>) => void | Promise<void>;
   onHonorariosChange: (val: number) => void;
   onClear: () => void;
+  onViewPdf: () => void;
 }
 
 const MonthCard: React.FC<MonthCardProps> = ({ 
   record, 
   onUpload, 
   onHonorariosChange, 
-  onClear 
+  onClear,
+  onViewPdf 
 }) => {
   const inputRef = useRef<HTMLInputElement>(null);
 
@@ -403,12 +562,24 @@ const MonthCard: React.FC<MonthCardProps> = ({
           )}
         </div>
         {record.status === 'ready' && (
-          <button 
-            onClick={onClear}
-            className="text-gray-300 hover:text-red-500 transition-colors"
-          >
-            <Trash2 size={18} />
-          </button>
+          <div className="flex gap-1">
+            {record.pdfUrl && (
+              <button 
+                onClick={onViewPdf}
+                className="text-gray-300 hover:text-blue-500 transition-colors p-1"
+                title="Ver PDF"
+              >
+                <Eye size={18} />
+              </button>
+            )}
+            <button 
+              onClick={onClear}
+              className="text-gray-300 hover:text-red-500 transition-colors p-1"
+              title="Borrar"
+            >
+              <Trash2 size={18} />
+            </button>
+          </div>
         )}
       </div>
 
